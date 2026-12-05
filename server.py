@@ -46,16 +46,22 @@ db_lock = threading.Lock()
 def hash_password(password, salt=None):
     if salt is None:
         salt = secrets.token_hex(8)
-    h = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
-    return f"{salt}${h}"
+    h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 240000).hex()
+    return f"pbkdf2${salt}${h}"
 
 
 def verify_password(password, stored):
     try:
-        salt, h = stored.split("$")
-    except ValueError:
+        parts = stored.split("$")
+        if len(parts) == 3 and parts[0] == "pbkdf2":
+            _, salt, expected = parts
+            actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 240000).hex()
+            return secrets.compare_digest(actual, expected)
+        salt, expected = parts
+        actual = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
+        return secrets.compare_digest(actual, expected)
+    except (ValueError, TypeError):
         return False
-    return hashlib.sha256((salt + password).encode("utf-8")).hexdigest() == h
 
 
 # ================== دیتابیس ==================
@@ -93,6 +99,9 @@ def init_db():
         folder_id INTEGER NOT NULL,
         user_id INTEGER,
         unit_id INTEGER
+    )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS session_tokens (
+        token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, created_at TEXT NOT NULL
     )""")
     conn.commit()
 
@@ -181,6 +190,7 @@ class ClientHandler(threading.Thread):
         self.log = log_func
         self.on_change = on_change
         self.user = None
+        self.session_token = None
 
     def run(self):
         self.log(f"اتصال جدید از {self.addr}")
@@ -208,12 +218,18 @@ class ClientHandler(threading.Thread):
 
         if cmd == "login":
             return self.do_login(msg)
-
+        if cmd == "resume":
+            return self.do_resume(msg)
+        if cmd == "logout":
+            return self.do_logout()
         if cmd == "list_folders":
             if not self.user:
                 return {"ok": False, "error": "ابتدا وارد شوید"}
             return {"ok": True, "data": get_accessible_folders(self.user)}
-
+        if cmd == "browse_folder":
+            if not self.user:
+                return {"ok": False, "error": "ابتدا وارد شوید"}
+            return self.browse_folder(msg)
         return {"ok": False, "error": "دستور نامعتبر"}
 
     def do_register(self, msg):
@@ -266,17 +282,82 @@ class ClientHandler(threading.Thread):
         if row["status"] == "disabled":
             return {"ok": False, "error": "حساب شما غیرفعال شده است"}
 
-        self.user = {
-            "id": row["id"],
-            "username": row["username"],
-            "full_name": row["full_name"],
-            "role": row["role"],
-            "unit_id": row["unit_id"],
-        }
+        if not row["password"].startswith("pbkdf2$"):
+            with db_lock:
+                conn2 = get_conn()
+                conn2.execute("UPDATE users SET password=? WHERE id=?", (hash_password(password), row["id"]))
+                conn2.commit()
+                conn2.close()
+        self.user = {"id": row["id"], "username": row["username"], "full_name": row["full_name"],
+                     "role": row["role"], "unit_id": row["unit_id"]}
+        self.session_token = secrets.token_urlsafe(40)
+        with db_lock:
+            conn3 = get_conn()
+            conn3.execute("INSERT INTO session_tokens(token_hash,user_id,created_at) VALUES (?,?,?)",
+                          (hashlib.sha256(self.session_token.encode()).hexdigest(), row["id"], datetime.datetime.now().isoformat()))
+            conn3.commit()
+            conn3.close()
+        return {"ok": True, "data": self.user, "token": self.session_token}
+
+    def do_resume(self, msg):
+        token = (msg.get("token") or "").strip()
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        with db_lock:
+            conn = get_conn()
+            row = conn.execute("""SELECT u.* FROM session_tokens t JOIN users u ON u.id=t.user_id
+                                  WHERE t.token_hash=? AND u.status='active'""", (digest,)).fetchone()
+            conn.close()
+        if not row:
+            return {"ok": False, "error": "نشست معتبر نیست"}
+        self.user = {"id": row["id"], "username": row["username"], "full_name": row["full_name"],
+                     "role": row["role"], "unit_id": row["unit_id"]}
+        self.session_token = token
         return {"ok": True, "data": self.user}
 
+    def do_logout(self):
+        if self.session_token:
+            digest = hashlib.sha256(self.session_token.encode()).hexdigest()
+            with db_lock:
+                conn = get_conn()
+                conn.execute("DELETE FROM session_tokens WHERE token_hash=?", (digest,))
+                conn.commit()
+                conn.close()
+        self.user = None
+        self.session_token = None
+        return {"ok": True}
 
-# ================== سرور شبکه ==================
+    def browse_folder(self, msg):
+        try:
+            folder_id = int(msg.get("folder_id"))
+            relative = msg.get("relative_path") or ""
+            normalized = relative.replace("\\\\", "/")
+            if os.path.isabs(relative) or any(p == ".." for p in normalized.split("/")):
+                return {"ok": False, "error": "مسیر درخواستی مجاز نیست"}
+            allowed = {int(f["id"]): f for f in get_accessible_folders(self.user)}
+            if folder_id not in allowed:
+                return {"ok": False, "error": "شما به این پوشه دسترسی ندارید"}
+            root_path = os.path.realpath(allowed[folder_id]["path"])
+            target = os.path.realpath(os.path.join(root_path, relative))
+            if os.path.commonpath([root_path, target]) != root_path or not os.path.isdir(target):
+                return {"ok": False, "error": "مسیر پوشه معتبر نیست"}
+            items = []
+            with os.scandir(target) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        stat = entry.stat(follow_symlinks=False)
+                        items.append({"name": entry.name, "is_dir": is_dir, "size": 0 if is_dir else stat.st_size})
+                    except OSError:
+                        continue
+            items.sort(key=lambda x: (not x["is_dir"], x["name"].casefold()))
+            return {"ok": True, "data": items}
+        except (OSError, ValueError, TypeError) as exc:
+            return {"ok": False, "error": f"خواندن پوشه ممکن نیست: {exc}"}
+
+
+# ================== سرور شبکه ================
 class NetworkServer:
     def __init__(self, log_func, on_change):
         self.log = log_func
@@ -321,7 +402,7 @@ class ServerApp:
     def __init__(self):
         init_db()
         self.log_queue = queue.Queue()
-        self.net = NetworkServer(self.queue_log, self.refresh_all)
+        self.net = NetworkServer(self.queue_log, lambda: self.root.after(0, self.refresh_all))
 
         self.root = tk.Tk()
         self.root.title("مدیریت شبکه مجال - سرور")
@@ -841,8 +922,10 @@ class ServerApp:
         except Exception:
             local_ip = "نامشخص"
 
+        self.local_ip = local_ip
         ttk.Label(info, text=f"آدرس IP این سرور: {local_ip}      پورت: {PORT}", font=("Tahoma", 11, "bold")).pack(anchor="e")
-        ttk.Label(info, text="این آدرس و پورت را در نرم‌افزار کلاینت وارد کنید.").pack(anchor="e")
+        ttk.Label(info, text="مدیر شبکه فایل تنظیمات کلاینت را از این بخش می‌سازد.").pack(anchor="e")
+        ttk.Button(info, text="ساخت فایل تنظیمات کلاینت", command=self.export_client_config).pack(anchor="e", pady=6)
 
         btns = ttk.Frame(frame)
         btns.pack(pady=5)
@@ -851,6 +934,18 @@ class ServerApp:
 
         self.log_text = tk.Text(frame, height=20)
         self.log_text.pack(fill="both", expand=True, padx=10, pady=10)
+
+    def export_client_config(self):
+        target = filedialog.asksaveasfilename(title="ذخیره تنظیمات کلاینت", initialfile="client_config.json",
+            defaultextension=".json", filetypes=[("JSON", "*.json")])
+        if not target:
+            return
+        try:
+            with open(target, "w", encoding="utf-8") as f:
+                json.dump({"server_ip": self.local_ip, "port": PORT}, f, ensure_ascii=False, indent=2)
+            messagebox.showinfo("انجام شد", "فایل ساخته شد؛ آن را کنار MajalClient.exe قرار دهید.")
+        except OSError as exc:
+            messagebox.showerror("خطا", str(exc))
 
     def stop_server(self):
         self.net.stop()
