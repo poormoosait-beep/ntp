@@ -1,0 +1,42 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller
+
+      - name: Build client EXE
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name MajalClient client.py
+
+      - name: Build server EXE
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name MajalServer server.py
+
+      - name: Publish EXE files
+        uses: actions/upload-artifact@v4
+        with:
+          name: Majal-Windows-EXE
+          path: |
+            dist/MajalClient.exe
+            dist/MajalServer.exe
+          if-no-files-found: error
+          retention-days: 30
