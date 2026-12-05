@@ -92,6 +92,8 @@ class ClientApp:
             return
         self.build_login()
         self.root.protocol("WM_DELETE_WINDOW", self.close_window)
+        if self.try_resume():
+            self.build_main()
         self.root.mainloop()
 
     def connect(self):
