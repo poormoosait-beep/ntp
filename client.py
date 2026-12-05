@@ -43,7 +43,7 @@ def protect_windows(data, decrypt=False):
     if decrypt:
         ok = crypt.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob))
     else:
-        ok = crypt.CryptProtectData(ctypes.byref(in_blob), "Majal session", None, None, None, 0, ctypes.byref(out_blob))
+        ok = crypt.CryptProtectData(ctypes.byref(in_blob), ctypes.c_wchar_p("Majal session"), None, None, None, 0, ctypes.byref(out_blob))
     if not ok: raise ctypes.WinError()
     try: return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally: ctypes.windll.kernel32.LocalFree(out_blob.pbData)
@@ -144,7 +144,9 @@ class ClientApp:
         token = load_token()
         if not token: return False
         resp = self.request("resume", token=token)
-        if resp and resp.get("ok"):
+        if resp is None:
+            return False
+        if resp.get("ok"):
             self.user = resp["data"]; return True
         clear_token()
         return False
