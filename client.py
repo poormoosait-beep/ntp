@@ -85,11 +85,11 @@ class ClientApp:
         self.root.geometry("1050x700")
         self.root.minsize(850, 580)
         self.root.option_add("*Font", ("Tahoma", 11))
-        enable_autostart()
         if not self.config:
             messagebox.showerror("تنظیمات مدیر", "فایل client_config.json کنار برنامه موجود نیست یا معتبر نیست.\nمدیر شبکه باید آن را از پنل سرور بسازد و کنار برنامه قرار دهد.")
             self.root.destroy()
             return
+        enable_autostart()
         self.build_login()
         self.root.protocol("WM_DELETE_WINDOW", self.close_window)
         if self.try_resume():
@@ -242,6 +242,4 @@ class ClientApp:
         for widget in self.root.winfo_children(): widget.destroy()
 
 if __name__ == "__main__":
-    app = ClientApp()
-    if app.root.winfo_exists() and app.try_resume():
-        app.build_main()
+    ClientApp()
